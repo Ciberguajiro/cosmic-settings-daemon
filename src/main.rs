@@ -213,6 +213,14 @@ impl SettingsDaemon {
         }
     }
 
+    /// Set DDC/CI brightness (0..=100) on external HDMI/DisplayPort/TV outputs.
+    async fn set_display_brightness_hdmi(&self, value: i32) {
+        if value >= 0 {
+            self.display_brightness_device
+                .set_brightness_hdmi(value as u32);
+        }
+    }
+
     #[zbus(property)]
     async fn keyboard_brightness(&self) -> i32 {
         -1

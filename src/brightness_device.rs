@@ -10,6 +10,14 @@ use crate::LogindSessionProxy;
 
 const BRIGHTNESS: u8 = 0x10;
 
+/// Convert a raw device value to the DDC/CI VCP 0x10 percentage.
+fn scale_to_ddc(value: u32, max: u32) -> u16 {
+    if max == 0 {
+        return 0;
+    }
+    ((u64::from(value.min(max)) * 100 / u64::from(max)) as u16).min(100)
+}
+
 fn invalid_data<E: Error + Send + Sync + 'static>(err: E) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
 }
@@ -239,6 +247,25 @@ impl BrightnessDevice {
         }
     }
 
+    fn set_dcc_level(&self, brightness: u16) {
+        {
+            let mut g = self.brightness_dcc.brightness.lock().unwrap();
+            *g = (brightness, g.1);
+        }
+        self.brightness_dcc.condvar.notify_all();
+    }
+
+    /// Set DDC/CI brightness directly for external outputs (HDMI, DisplayPort
+    /// and TV monitors supporting VCP 0x10), independent of the internal sysfs
+    /// backlight. `value` is a percentage clamped to 0..=100.
+    ///
+    /// This is unrelated to the PipeWire audio route
+    /// `cosmic_pipewire::route::PortType::HDMI`, which classifies SPA audio
+    /// port types rather than video outputs.
+    pub fn set_brightness_hdmi(&self, value: u32) {
+        self.set_dcc_level(value.min(100) as u16);
+    }
+
     pub async fn set_brightness(
         &self,
         logind_session: &LogindSessionProxy<'_>,
@@ -248,13 +275,8 @@ impl BrightnessDevice {
         // Keyboard LEDs and other subsystems can still use 0.
         let clamped = value.clamp(self.min_brightness(), self.max_brightness.unwrap_or(100));
 
-        let b_dcc = (clamped * 100 / self.max_brightness.unwrap_or(100)) as u16;
-        {
-            let mut g = self.brightness_dcc.brightness.lock().unwrap();
-            *g = (b_dcc, g.1);
-        }
-
-        self.brightness_dcc.condvar.notify_all();
+        let b_dcc = scale_to_ddc(clamped, self.max_brightness.unwrap_or(100));
+        self.set_dcc_level(b_dcc);
 
         if let Some((subsystem, sysname)) = self.subsystem.zip(self.sysname.as_ref()) {
             logind_session
@@ -266,5 +288,41 @@ impl BrightnessDevice {
             .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_device() -> BrightnessDevice {
+        BrightnessDevice {
+            subsystem: None,
+            sysname: None,
+            max_brightness: Some(100),
+            brightness_dcc: Arc::new(DdcThread {
+                brightness: Mutex::new((100, false)),
+                condvar: std::sync::Condvar::new(),
+                loading: false.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn ddc_scaling_clamps_to_percentage() {
+        assert_eq!(scale_to_ddc(0, 100), 0);
+        assert_eq!(scale_to_ddc(50, 100), 50);
+        assert_eq!(scale_to_ddc(150, 100), 100);
+        assert_eq!(scale_to_ddc(500, 1000), 50);
+        assert_eq!(scale_to_ddc(10, 0), 0);
+    }
+
+    #[test]
+    fn set_brightness_hdmi_clamps_to_100() {
+        let device = test_device();
+        device.set_brightness_hdmi(42);
+        assert_eq!(device.brightness_dcc.brightness.lock().unwrap().0, 42);
+        device.set_brightness_hdmi(150);
+        assert_eq!(device.brightness_dcc.brightness.lock().unwrap().0, 100);
     }
 }
